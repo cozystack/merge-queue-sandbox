@@ -62,10 +62,9 @@ on:
 # approved commit with its own head, so the newest run judges the whole
 # distance and a cancelled one leaves nothing undone.
 concurrency:
-  group: review-judge-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
+  group: review-judge-${{ github.event.pull_request.number }}
   cancel-in-progress: true
-permissions:
-  contents: read
+permissions: {}
 env:
   STATUS_CONTEXT: Review Judge
 jobs:
