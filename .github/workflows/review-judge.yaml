@@ -64,7 +64,8 @@ on:
 concurrency:
   group: review-judge-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
   cancel-in-progress: true
-permissions: {}
+permissions:
+  contents: read
 env:
   STATUS_CONTEXT: Review Judge
 jobs:
@@ -184,8 +185,7 @@ jobs:
     if: ${{ needs.compare.outputs.ask == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
+    permissions: {}
     steps:
       - name: Check out the judge's scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
