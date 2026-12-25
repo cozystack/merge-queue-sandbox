@@ -1,0 +1,481 @@
+name: E2E (fork)
+# Privileged half of the fork-PR e2e split (#3257).
+#
+# A fork PR's `pull_request` run (pull-requests.yaml) carries no registry
+# credentials, so it builds every image to an OCI archive and uploads it as an
+# artifact instead of pushing (OCI_EXPORT_DIR). This workflow runs from the
+# DEFAULT branch after that run completes — so it DOES have secrets — and:
+#   1. pushes the pre-built image archives to OCIR BY DIGEST and flux-pushes the
+#      digest-pinned packages tree (job `publish`); and
+#   2. runs the e2e suite against them and reports the required "E2E Tests"
+#      commit status back on the PR head SHA (jobs `e2e` + `report`).
+#
+# Security boundary: the untrusted fork code produced only opaque artifacts. The
+# OCIR push token is live ONLY in `publish`, and only after its last step that
+# runs anything but a fixed binary (git/skopeo/flux) over data. `publish` does
+# evaluate Makefiles once, with `make -n`, to derive the image allowlist — from
+# the BASE tree and before the login, never from the fork's Makefiles and never
+# with the credential loaded. No fork-authored script runs in that job at all. The
+# fork's images and test scripts run only in `e2e`, which has NO push token and
+# runs in an ephemeral sandbox. This is why the split exists instead of a
+# pull_request_target run that would hand fork code the credentials directly.
+#
+# Same-repo PRs are handled entirely by pull-requests.yaml; this workflow no-ops
+# for them (see the `resolve` job guard).
+on:
+  workflow_run:
+    workflows: ["Pull Request"]
+    types: [completed]
+# Cancel a stale privileged run when the fork pushes again (a newer Pull Request
+# run for the same fork branch supersedes it). Keyed by fork repo + branch since
+# the PR number is not known at workflow level.
+#
+# A triggering run that concluded `cancelled` or `skipped` gets a group of its
+# OWN, keyed by that run's id. Such a run built nothing — labelling an open fork
+# PR produces one, because `plan` in pull-requests.yaml discards every label a
+# fork run could not publish for and every job skips — and `resolve` recognises
+# it and posts no status at all. In the shared group it would still cancel the live
+# privileged run that DOES own the status for that head SHA, and the pair
+# "cancel the owner, then post nothing" leaves the SHA at "Expected" with
+# nothing left to flip it: the run that replaced the owner is the very one that
+# decided to stay silent, so only a new push recovers it. Keyed by run id, a
+# discarded run can cancel only itself.
+concurrency:
+  group: e2e-fork-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}${{ (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped') && format('-discarded-{0}', github.event.workflow_run.id) || '' }}
+  cancel-in-progress: true
+env:
+  REGISTRY: iad.ocir.io/idyksih5sir9/cozystack
+permissions:
+  contents: read
+jobs:
+  # Decide whether this is a fork PR that needs e2e, resolve its PR number and
+  # head SHA, and post the pending "E2E Tests" commit status so the PR is not
+  # mergeable until `report` concludes it. Every decision is derived from data the fork
+  # cannot forge — the workflow_run conclusion, the base-repo PR list, and the
+  # base-repo PR file list — NOT from the presence/absence of an artifact the
+  # fork's own build controls. Fail-closed if the fork build failed or the
+  # pr-patch artifact is missing; green-and-stop only for a PR whose file list
+  # hack/code-changed.sh calls non-code (verified against the base-repo API).
+  resolve:
+    name: Resolve fork PR
+    # Only fork PRs: head_repository differs from the base repository. Same-repo
+    # PRs get "E2E Tests" from pull-requests.yaml's e2e-report job instead.
+    if: >-
+      ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.event.workflow_run.repository.full_name }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      should_run: ${{ steps.r.outputs.should_run }}
+      pr_number: ${{ steps.r.outputs.pr_number }}
+      head_sha: ${{ steps.r.outputs.head_sha }}
+      run_id: ${{ steps.r.outputs.run_id }}
+      # TIA inputs derived from TRUSTED base-repo data (the PR file list and
+      # labels), NOT the fork-controlled merge-ref diff. That covers the INPUTS
+      # only — the selector and the suites themselves run from the fork tree in
+      # the `e2e` job; see that job's header for what actually holds.
+      changed_b64: ${{ steps.r.outputs.changed_b64 }}
+      full_e2e: ${{ steps.r.outputs.full_e2e }}
+      # 'false' when the suite was asked for by a label on a pull request the
+      # merge queue tests anyway: `report` then writes its result under a
+      # context nothing requires. Anything else means it decides "E2E Tests".
+      gating: ${{ steps.r.outputs.gating }}
+    steps:
+      # The docs-only classifier for the verdict below. Under workflow_run this
+      # checks out the base repository's default branch, never the fork.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: hack
+      # Decide the verdict and post the "E2E Tests" commit status directly, with
+      # this job's default (workflow_run) token — it already has the actions:read
+      # / pull-requests:read scopes the lookups need, plus statuses:write from the
+      # job permissions. A commit status (not a check-run) is the merge gate; see
+      # pull-requests.yaml's e2e-report and docs/agents/e2e-testing.md §10.
+      - name: Resolve fork PR and post "E2E Tests" status
+        id: r
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        with:
+          script: |
+            const { HEAD_SHA, RUN_ID, CONCLUSION } = process.env;
+            const { owner, repo } = context.repo;
+            // Validate the SHA before it flows into a status target / image tag.
+            if (!/^[0-9a-f]{40}$/.test(HEAD_SHA)) {
+              core.setFailed(`unexpected head_sha '${HEAD_SHA}'`);
+              return;
+            }
+            core.setOutput('head_sha', HEAD_SHA);
+            core.setOutput('run_id', String(RUN_ID));
+
+            const target_url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const setStatus = (state, description) => github.rest.repos.createCommitStatus({
+              owner, repo, sha: HEAD_SHA, state, context: 'E2E Tests', description, target_url,
+            });
+            // Post a TERMINAL status (docs-only success / fail-closed failure) and
+            // stop — no privileged run needed. `report` never runs for these
+            // (guarded on should_run).
+            const decide = async (state, description) => {
+              await setStatus(state, description);
+              core.setOutput('should_run', 'false');
+            };
+
+            // A CANCELLED or wholly-SKIPPED triggering run is not a verdict.
+            // cancel-in-progress kills the live run when the fork pushes again
+            // (and, before the label-group split in pull-requests.yaml, when
+            // anyone labelled the PR); the run that replaces it reports on its
+            // own SHA. Posting `failure` from here would stamp a false red on a
+            // SHA whose e2e never ran, and nothing would flip it back — the
+            // replacement run for the SAME SHA takes the discarded-label path
+            // below and posts nothing. Checked on the conclusion rather than on
+            // the job list because a cancelled run can report no jobs at all,
+            // which would make the `Plan build` lookup below miss. Fail-closed
+            // either way: an unposted required status stays "Expected", so
+            // declining to post can only preserve a verdict a real run reached.
+            if (CONCLUSION === 'cancelled' || CONCLUSION === 'skipped') {
+              console.log(`Triggering run ${RUN_ID} concluded '${CONCLUSION}' — leaving "E2E Tests" untouched.`);
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            // Discarded label event: pull-requests.yaml triggers on `labeled` but
+            // its `plan` guard discards every label a fork run could not publish
+            // for, so such a run skips every job and builds nothing. That guard
+            // admits full-e2e, and admits `release` for SAME-REPO PRs only —
+            // deliberately, for this check. A `release`-labelled run reaches
+            // `plan` but has `build`/`finalize` gated off by its own label, so it
+            // succeeds having produced no pr-patch, and this lane would take it
+            // for a real run and fail closed below on the missing artifact. The
+            // same shape still reaches here from a PUSH to a fork PR somebody
+            // mislabelled `release`; that predates promotion using the label and
+            // is not fixed here. Post NOTHING and stop —
+            // deciding here would overwrite an already-green status with red (via
+            // the CONCLUSION check or the missing-pr-patch check below) every time
+            // anyone labels an open fork PR. Fail-closed: statuses are per-SHA and
+            // an unposted required status stays "Expected", which blocks the merge,
+            // so declining to post can only ever preserve a verdict a real run
+            // reached — never invent one. A fork editing the workflow to force this
+            // path just leaves its head SHA with no status, i.e. not mergeable.
+            const jobs = await github.paginate(
+              github.rest.actions.listJobsForWorkflowRun,
+              { owner, repo, run_id: RUN_ID, per_page: 100 },
+            );
+            const plan = jobs.find(j => j.name === 'Plan build');
+            if (plan && plan.conclusion === 'skipped') {
+              console.log(`Triggering run ${RUN_ID} skipped 'Plan build' (discarded label event) — leaving "E2E Tests" untouched.`);
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            // Past the two silent returns, this run owns the status for this
+            // SHA, so claim it before doing anything that can throw. Every
+            // lookup below is a network call, and github-script turns a 5xx
+            // into a failed job: `report` is then skipped for want of
+            // should_run, nothing writes the context, and a head SHA that was
+            // already green stays green with no suite behind it. Opening here
+            // makes that path leave `pending` instead, which blocks. Later
+            // branches overwrite it through `decide()` as before.
+            //
+            // The jobs lookup above cannot move below this line: the
+            // discarded-label decision depends on it, and posting before that
+            // decision is what would let a run stamp a status it does not own.
+            // A failure there therefore still leaves the SHA untouched, which
+            // is the deliberate half of the trade rather than an oversight.
+            await setStatus('pending', 'Running e2e in the privileged fork workflow…');
+
+            // Fork build did not succeed → fail the required status (fail-closed).
+            if (CONCLUSION !== 'success') {
+              await decide('failure', `Pull Request workflow concluded '${CONCLUSION}'; e2e not run`);
+              return;
+            }
+
+            // Resolve the PR number for this commit. Neither obvious lookup
+            // works for a fork: `workflow_run.pull_requests` is empty for a
+            // cross-repository run, and the association endpoint this used to
+            // call, `listPullRequestsAssociatedWithCommit`, returns nothing
+            // either — a fork PR head reaches the base repo only as
+            // `refs/pull/<n>/head`, and that association index does not walk
+            // `refs/pull/*`. It resolves same-repo heads fine, which is exactly
+            // why the hole stayed invisible: every fork PR fail-closed right
+            // here on `found 0` and no fork run ever reached publish or e2e,
+            // while same-repo PRs get "E2E Tests" from pull-requests.yaml and
+            // never enter this workflow at all.
+            //
+            // So enumerate the base repo's OPEN pull requests and match on the
+            // head SHA. Same trust properties as the call it replaces — plain
+            // base-repo API data, nothing the fork can forge — and asking for
+            // `state: 'open'` at the source keeps the old rule that a closed or
+            // merged PR never counts, so a fork cannot point a stale commit at
+            // a green.
+            // Paginated, like every other lookup in this script. Here it is
+            // load-bearing twice over: the PR being looked for is frequently
+            // not on the first page at all, and the check below counts matches,
+            // so a single page would also miss the second PR in exactly the
+            // case that count exists to catch.
+            const openPrs = await github.paginate(
+              github.rest.pulls.list,
+              { owner, repo, state: 'open', per_page: 100 },
+            );
+            // Exactly one PR AT this head, not the first match. A single
+            // branch may have several open PRs against different base branches,
+            // and every decision below is taken from whichever PR this picks:
+            // the merge-ref checkout, the docs-only verdict, the TIA file list,
+            // while the status is written to the head SHA all of them share.
+            // Taking the first would let a verdict computed for one PR satisfy
+            // another, including a docs-only green for a PR whose own base sees
+            // code. The HEAD^2 == head_sha assert downstream cannot catch that:
+            // it holds for every PR sitting on the commit.
+            //
+            // Matching head.sha, rather than any notion of reachability, is
+            // what keeps the guard as narrow as its reason. Stack one branch on
+            // another and open both PRs, and the lower PR's head is merely
+            // CONTAINED in the upper branch; counting that as two would fail
+            // the lower PR closed on a state its author cannot clear by
+            // pushing. That is the same unfixable red this workflow refuses to
+            // inflict elsewhere. Two PRs genuinely at the same head still fail
+            // closed, which is the case the guard exists for.
+            const open = openPrs.filter(p => p.head && p.head.sha === HEAD_SHA);
+            if (open.length !== 1) {
+              await decide('failure', `expected exactly one open PR for ${HEAD_SHA}, found ${open.length}`);
+              return;
+            }
+            const pr = open[0];
+            // Validate it is a bare integer before it flows into a checkout ref.
+            const prNumber = String(pr.number);
+            if (!/^[0-9]+$/.test(prNumber)) {
+              await decide('failure', `unexpected PR number '${prNumber}' for ${HEAD_SHA}`);
+              return;
+            }
+            core.setOutput('pr_number', prNumber);
+
+            // Docs-only decision from TRUSTED data: the base-repo PR file list,
+            // NOT the presence of a fork-build artifact. A fork controls whether
+            // pull-requests.yaml emits pr-patch (its plan step runs from the fork
+            // merge commit), so inferring docs-only from a missing artifact would
+            // let a fork skip e2e and conclude green with nothing tested (#3257).
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: Number(prNumber), per_page: 100,
+            });
+            // listFiles is capped at 3000 files. A truncated list could omit the
+            // only non-docs path and green the gate, so fail closed at the cap
+            // rather than rule docs-only on a list we know may be incomplete.
+            if (files.length >= 3000) {
+              await decide('failure', 'PR file list hit the 3000-file API cap — cannot verify docs-only');
+              return;
+            }
+            // Paths with nothing to build and nothing for e2e to install: docs,
+            // and the CI-only Go tools no image builds. pull-requests.yaml's
+            // plan job answers the same question with the same prefixes, and
+            // hack/gate-concurrency-contract.bats holds the two lists equal.
+            //
+            // A rename reports the NEW path in `filename` and the old one in
+            // `previous_filename`. List BOTH, the shape `git diff --no-renames`
+            // gives the in-tree plan job, so a packages/… -> docs/… rename
+            // still reads as code. hack/code-changed.sh (base repo, checked
+            // out above) is the one classifier for both lanes.
+            const paths = files.flatMap(f => [f.filename, f.previous_filename])
+              .filter(p => typeof p === 'string');
+            const listFile = `${process.env.RUNNER_TEMP}/pr-files.txt`;
+            require('fs').writeFileSync(listFile, paths.map(p => `${p}\n`).join(''));
+            let code = '';
+            await exec.exec('hack/code-changed.sh', [listFile],
+              { listeners: { stdout: d => { code += d.toString(); } } });
+            if (code.trim() === 'false') {
+              await decide('success', 'no code changed (docs/metadata only, verified via PR file list) — e2e not required');
+              return;
+            }
+
+            // Non-docs change → e2e is REQUIRED. The fork build must have produced
+            // the pr-patch artifact; a missing one means the build did not
+            // complete, so fail closed (never conclude green without running e2e).
+            const arts = await github.paginate(
+              github.rest.actions.listWorkflowRunArtifacts,
+              { owner, repo, run_id: RUN_ID, per_page: 100 },
+            );
+            if (!arts.some(a => a.name === 'pr-patch')) {
+              await decide('failure', 'expected pr-patch artifact is missing — the fork build did not complete');
+              return;
+            }
+
+            // Test-Impact Analysis inputs, from the SAME trusted sources as the
+            // docs-only decision above: the base-repo PR file list drives suite
+            // selection (base64 so newlines survive the job output), and the
+            // base-repo PR labels drive the full-e2e override. Deriving these
+            // from `git diff` on the fork-controlled merge ref would hand a
+            // fork a second way to make TIA select nothing, on top of the one
+            // it already has — the selector runs from the fork tree, so this
+            // hardens the input and not the decision. select-e2e.sh now
+            // classifies every path it is given: shared build inputs and the
+            // e2e harness escalate to the full suite, paths that cannot affect
+            // what e2e exercises are named inert and select nothing, and a path
+            // matching neither escalates rather than returning empty. So an
+            // empty selection reaching this lane means some rule decided the
+            // change cannot affect a suite, not that the selector never
+            // recognised the path, which is what used to make it a fail-open
+            // (#3392).
+            // Both sides of a rename go to TIA too: the old path is a removal
+            // the selector must see (a moved packages/<app>/… still affects
+            // that app's suite). Extra paths can only widen the selection.
+            // Trailing newline: belt to the selector's braces. It used to be
+            // load-bearing, because `while IFS= read -r file` drops an
+            // unterminated last line and that silently emptied the selection
+            // for a one-file PR. select-e2e.sh now guards its own loop with
+            // `|| [ -n "$file" ]`, so the terminator no longer decides
+            // anything. It stays because emitting a text file that ends in a
+            // newline is the contract every other reader will assume, and
+            // because the guard and this line are in different files that can
+            // be changed by different people.
+            const changed = files
+              .flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename])
+              .join('\n') + '\n';
+            core.setOutput('changed_b64', Buffer.from(changed, 'utf8').toString('base64'));
+            const fullE2e = (pr.labels || []).some(l => l.name === 'full-e2e');
+            core.setOutput('full_e2e', fullE2e ? 'true' : 'false');
+
+            // Where the suite runs. A base branch with a merge queue tests the
+            // pull request in the queue, on a merge group that is a branch of
+            // this repository and builds like one, so the privileged half of
+            // this lane has nothing to publish or run and the status reports
+            // the fork's own build. The same classifier, queue lookup and
+            // labels as `plan` in pull-requests.yaml, read here from the base
+            // repository: the fork's run cannot be asked.
+            //
+            // A lookup that fails counts as no queue, so the suite runs here.
+            let queue = 'unknown';
+            try {
+              const q = await github.graphql(
+                `query($owner: String!, $name: String!, $branch: String!) {
+                   repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } }
+                 }`,
+                { owner, name: repo, branch: pr.base.ref },
+              );
+              queue = q.repository.mergeQueue !== null ? 'true' : 'false';
+            } catch (err) {
+              core.warning(`could not look up a merge queue on ${pr.base.ref} (${err}) — running e2e for this pull request`);
+            }
+            const labelsFile = `${process.env.RUNNER_TEMP}/pr-labels.txt`;
+            require('fs').writeFileSync(labelsFile, (pr.labels || []).map(l => `${l.name}\n`).join(''));
+            let mode = '';
+            await exec.exec('hack/pr-e2e-mode.sh', ['pull_request', queue, labelsFile],
+              { listeners: { stdout: d => { mode += d.toString(); } } });
+            mode = mode.trim();
+            core.info(`Merge queue on ${pr.base.ref}: ${queue}; e2e: ${mode}`);
+            if (mode === 'deferred') {
+              await decide('success', 'fork build passed — e2e runs in the merge queue');
+              return;
+            }
+            if (mode === 'optional') {
+              // A label asked for the suite here. It runs, and its result goes
+              // to a context of its own: a run somebody asked for must not be
+              // able to keep the pull request out of the queue that tests it
+              // anyway, and with no `unlabeled` trigger a red could only be
+              // cleared by a push.
+              await setStatus('success', 'fork build passed — e2e gates in the merge queue (the run here is informational)');
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha: HEAD_SHA, state: 'pending', context: 'E2E (on request)',
+                description: 'Running e2e in the privileged fork workflow…', target_url,
+              });
+              core.setOutput('gating', 'false');
+            } else {
+              core.setOutput('gating', 'true');
+            }
+
+            // Real run: the pending status was posted above, as soon as this
+            // run was known to own the SHA. `report` flips it to the terminal
+            // state after publish + e2e.
+            core.setOutput('should_run', 'true');
+  # Push the fork-built image archives to OCIR by digest and flux-push the
+  # digest-pinned packages tree. No fork-authored script runs here at all, and
+  # while the OCIR token is live only fixed binaries touch the fork's content:
+  # the one step that evaluates Makefiles (`make -n` over the BASE tree, for the
+  # image allowlist) is ordered ahead of the login. Keep that order.
+  publish:
+    name: Push fork images + packages artifact (stub)
+    needs:
+      - resolve
+    if: ${{ needs.resolve.outputs.should_run == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo published
+  # Run the e2e suite against the pushed closure. NO OCIR push token here — the
+  # sandbox pulls images anonymously; the fork's images/scripts run only in this
+  # ephemeral job. Mirrors pull-requests.yaml's in-tree e2e, including Chainsaw
+  # Test-Impact Analysis, whose INPUTS come from resolve's trusted base-repo
+  # file list rather than a merge-ref diff the fork could shape.
+  #
+  # What that does NOT buy: this job runs from the fork's own tree, so the
+  # selector (hack/select-e2e.sh), the suites under hack/e2e-chainsaw/, the
+  # install bats and packages/core/testing's recipes are all fork-authored. A
+  # fork that wants its own suite to pass can simply edit them, and no amount
+  # of input hardening changes that. This job is a correctness gate that stops
+  # an honest contributor shipping a regression, not a boundary against a
+  # hostile one — the boundary is the maintainer approval required before any
+  # fork run executes at all (see §10 of docs/agents/e2e-testing.md), plus the
+  # fact that nothing here holds a credential worth stealing.
+  e2e:
+    name: E2E (fork run, stub)
+    needs:
+      - resolve
+      - publish
+    if: ${{ needs.resolve.outputs.should_run == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 20; echo passed
+  # Flip the pending "E2E Tests" commit status posted by `resolve` to its
+  # terminal state. Runs on failure too, so a failed publish or e2e turns the
+  # status red rather than leaving it stuck pending; success only when the e2e
+  # job passed.
+  #
+  # `!cancelled()` rather than `always()`, matching e2e-report on the same-repo
+  # lane. A cancelled privileged run no longer owns the status for its head SHA
+  # — something superseded it, and that something is now responsible — so
+  # stamping `failure` from here paints a red on a suite that never finished,
+  # on a SHA whose real verdict is still hours away. Staying silent is
+  # fail-closed: the `pending` this run already posted survives until the
+  # superseding run concludes.
+  report:
+    name: Report fork E2E status
+    needs: [resolve, publish, e2e]
+    if: ${{ !cancelled() && needs.resolve.outputs.should_run == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Report "E2E Tests" commit status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          GATING: ${{ needs.resolve.outputs.gating }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { PUBLISH_RESULT, E2E_RESULT, HEAD_SHA, GATING, RUN_URL } = process.env;
+            const { owner, repo } = context.repo;
+            // Only an explicit 'false' moves the result off the required
+            // context; `resolve` set it after concluding "E2E Tests" itself.
+            const statusContext = GATING === 'false' ? 'E2E (on request)' : 'E2E Tests';
+            let state, description;
+            if (E2E_RESULT === 'success') {
+              state = 'success';
+              description = 'fork e2e passed (privileged run)';
+            } else if (PUBLISH_RESULT !== 'success') {
+              state = 'failure';
+              description = `image/artifact publish did not succeed (result: ${PUBLISH_RESULT})`;
+            } else {
+              state = 'failure';
+              description = `fork e2e did not pass (result: ${E2E_RESULT})`;
+            }
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: HEAD_SHA, state, context: statusContext,
+              description, target_url: RUN_URL,
+            });
+            core.info(`${statusContext} → ${state}: ${description}`);

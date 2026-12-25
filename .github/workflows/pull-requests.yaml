@@ -1,0 +1,578 @@
+name: Pull Request
+env:
+  # TODO: unhardcode this
+  REGISTRY: iad.ocir.io/idyksih5sir9/cozystack
+  # The two names a run is known by, for both events this workflow runs on. A
+  # merge group has no pull request in its payload, so every expression that
+  # read the pull request's number or head for these reads them here instead.
+  #
+  # The tag is unique per (pull request, commit) or per merge group, so two
+  # builds never push the same one. The status goes on the commit the branch
+  # rules read it from: the pull request's head, or the head of the merge
+  # group, which is the commit the queue fast-forwards the base branch to.
+  RUN_IMAGE_TAG: ${{ github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha) || format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) }}
+  STATUS_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+on:
+  pull_request:
+    # `labeled` makes the promote PR's release-candidate verification and the
+    # manual e2e and full-e2e opt-ins actionable after the PR is opened. The
+    # plan/resolve guards below discard every other label event before it can
+    # launch work.
+    types: [opened, synchronize, reopened, labeled]
+  # The merge queue asks for the required checks of a merge group: the pull
+  # request merged onto the base branch and onto everything queued ahead of
+  # it. This is where the e2e suite gates a branch that has a queue; see `plan`
+  # for how a run decides, and docs/agents/e2e-testing.md §10.
+  #
+  # A merge group is a branch of this repository whatever repository the pull
+  # request came from, so its run has the registry credentials and takes the
+  # same-repo path throughout: every `head.repo.fork` below reads empty here.
+  # That is deliberate. A fork's change reaches a merge group only after it was
+  # approved and a maintainer queued it, which is the bar it clears to reach
+  # the base branch, where build-main.yaml runs it with the same credentials.
+  merge_group:
+    types: [checks_requested]
+# Cancel in‑flight runs for the same PR when a new push arrives.
+#
+# A `labeled` event that `plan` discards gets its OWN group, so labelling an
+# open PR cannot cancel a live opened/synchronize run. Any label other than
+# full-e2e/release makes `plan` skip, and `e2e-report` skips with it, so without the
+# split the pair "cancel the real run, then skip" left the head SHA with no
+# "E2E Tests" status at all — and an unposted required status stays "Expected",
+# blocking the merge until someone pushes again or re-runs the cancelled run.
+# Observed on live CI: run 30614258694 (cancelled) followed by 30614280603
+# (skipped) on the same SHA, 24s apart, from a maintainer adding kind/* labels
+# just after a push. (`pr-labeler` cannot cause this — it labels with the
+# default GITHUB_TOKEN, which by design triggers no further workflow runs.)
+#
+# The condition is the exact complement of `plan`'s guard, so only a run that
+# will publish NOTHING is moved aside. A `labeled` run carrying full-e2e or
+# release does publish, so it stays in the main group and supersedes the head
+# run the way a push does. That keeps exactly one publisher of the `E2E Tests`
+# context alive per head SHA, which the status depends on: two live publishers are latest-wins
+# per context, and the full suite is the superset, so a full-e2e run that fails
+# early — a build flake, a suite failing at minute twenty — would finish before
+# the narrower head run it was meant to widen, and that run's later green would
+# erase the failure. Cancelling also means opting into the full suite costs one
+# suite rather than two, and a second label landing afterwards cannot cancel the
+# full-e2e run, because it is no longer in the same group as it.
+#
+# `release` publishes on the SAME-REPO lane only, hence the fork term. A promote
+# PR is opened same-repo by the release bot, so the label on a fork PR is always
+# a mislabel — and on that lane it would be a destructive one. e2e-fork.yaml's
+# `resolve` decides "this run built nothing, so it is not a verdict" by asking
+# whether `Plan build` skipped; a fork run that gets past `plan` then fails
+# closed on the pr-patch artifact its own `release` label gated off, posting red
+# on a suite that was never going to run, with no `unlabeled` trigger to undo
+# it. Excluding forks keeps the label as inert on that lane as it was before
+# promotion started using it. The term appears in both this key and `plan`'s
+# guard because the two must stay exact complements: NOT(A OR B OR (C AND NOT
+# F)) is (NOT A) AND (NOT B) AND (NOT C OR F), and for a same-repo PR F is false
+# and both sides reduce to exactly what they were.
+concurrency:
+  group: pr-${{ github.workflow }}-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-e2e' && github.event.label.name != 'e2e' && (github.event.label.name != 'release' || github.event.pull_request.head.repo.fork)) && '-label' || '' }}
+  cancel-in-progress: true
+# Top-level token defaults to read-only. A job-level block replaces this one
+# rather than adding to it, so each job restates every scope it needs.
+permissions:
+  contents: read
+jobs:
+  # Compute the docs-only gate (hack/code-changed.sh) and the per-package
+  # build matrix from the PR diff. hack/build-matrix.sh parses the root
+  # Makefile `build:` target (the single source of truth) and emits only the
+  # units whose package dir changed,
+  # escalating to the full set on a shared-dependency change. talos + installer
+  # and the Kairos worker disks are handled by dedicated jobs (see
+  # build-matrix.sh and the build-kairos-worker job for why).
+  plan:
+    name: Plan build
+    runs-on: ubuntu-latest
+    # Exact complement of the concurrency key above; see the reasoning there,
+    # including why `release` is admitted for same-repo PRs only.
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-e2e' || github.event.label.name == 'e2e' || (github.event.label.name == 'release' && !github.event.pull_request.head.repo.fork)
+    permissions:
+      contents: read
+      # For the opening `E2E Tests` status below; e2e-report writes the terminal
+      # one with the same scope.
+      statuses: write
+    outputs:
+      code: ${{ steps.p.outputs.code }}
+      docs: ${{ steps.p.outputs.docs }}
+      matrix: ${{ steps.p.outputs.matrix }}
+      any: ${{ steps.p.outputs.any }}
+      touched: ${{ steps.p.outputs.touched }}
+      talos: ${{ steps.p.outputs.talos }}
+      kairos-worker: ${{ steps.p.outputs.kairos-worker }}
+      worker_upgrade: ${{ steps.p.outputs.worker_upgrade }}
+      e2e: ${{ steps.mode.outputs.e2e }}
+      full_e2e: ${{ steps.mode.outputs.full_e2e }}
+    steps:
+      # Claim the required context for THIS run before anything can be merged on
+      # the strength of the last one. Commit statuses are latest-wins per (sha,
+      # context) and nothing expires them, so a head SHA that already went green
+      # keeps reading green while a newly started run works — re-run all jobs, a
+      # full-e2e label, a reopen — and the PR stays mergeable through a suite
+      # that may be about to fail. While the gate was a job, GitHub created a
+      # fresh non-success check run each time and that window did not exist.
+      # Overwriting with `pending` here restores it: the run that owns the
+      # status says so at the start and concludes it in e2e-report.
+      #
+      # Same-repo only. A fork's `pull_request` token is read-only, so this call
+      # would 403 and fail `plan` on every fork PR, and that read-only token is
+      # exactly what makes the whole commit-status design safe (§10). Fork PRs
+      # get their pending from e2e-fork.yaml's `resolve` instead, which is
+      # privileged.
+      #
+      # Note what that costs a fork. `resolve` cannot start until this entire
+      # run has finished, so the window this step shuts in seconds stays open
+      # for the length of the build on the fork lane. Structural rather than an
+      # oversight, since a read-only token cannot post a status at any point in
+      # the run, and bounded by the build. §10 records it.
+      - name: Open the "E2E Tests" status for this run
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        # A transient status-API failure here must not take the run with it.
+        # This step is the first in `plan`, and `plan` is what `checks`,
+        # `build`, `build-talos`, `build-kairos-worker`, `finalize` and `e2e`
+        # all hang off, so a failure costs a full rebuild for nothing.
+        # Skipping the opener only degrades to the behaviour that preceded
+        # it — the terminal status still gets posted by `e2e-report`, and a
+        # run that dies before that leaves the merge blocked either way.
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ env.STATUS_SHA }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { HEAD_SHA, RUN_URL } = process.env;
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: HEAD_SHA,
+              state: 'pending',
+              context: 'E2E Tests',
+              description: 'e2e in progress — this run has not reported yet',
+              target_url: RUN_URL,
+            });
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Where the suite runs, and whether it decides "E2E Tests" there
+      # (hack/pr-e2e-mode.sh has the three answers). A branch with a merge
+      # queue tests a pull request in the queue, against what it is merged
+      # into, so a push to that pull request builds and runs the unit tests
+      # and leaves the suite for the queue unless a label asks for it.
+      #
+      # The queue is looked up rather than configured. GraphQL answers for a
+      # queue required by a ruleset and for one required by classic branch
+      # protection alike, where the REST rules endpoint sees only rulesets,
+      # and a fork's run cannot read a repository variable at all. Reading the
+      # branch's own state also means there is no order in which this workflow
+      # and the queue have to be switched on: until the queue exists, and on
+      # every branch that has none (the release lines), a pull request is
+      # tested as it was before. A lookup that fails counts as no queue.
+      #
+      # A merge group carries no pull request and so no labels; its branch
+      # names the one pull request it is for (`…/pr-<number>-<sha>`), and the
+      # labels are read from there, for `full-e2e` to mean in the queue what
+      # it means on a pull request.
+      - name: Decide where e2e runs
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+          MERGE_GROUP_REF: ${{ github.event.merge_group.head_ref }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -eu
+          BASE_REF="${BASE_REF#refs/heads/}"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          name="${GITHUB_REPOSITORY#*/}"
+          labels="$RUNNER_TEMP/pr-labels.txt"
+          if [ "$EVENT_NAME" = merge_group ]; then
+            number="$(printf '%s\n' "$MERGE_GROUP_REF" | sed -nE 's#^refs/heads/gh-readonly-queue/.*/pr-([0-9]+)-[0-9a-f]+$#\1#p')"
+            if [ -z "$number" ]; then
+              echo "::error title=merge-group::cannot read a pull request number from '${MERGE_GROUP_REF}'"
+              exit 1
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq '.labels[].name' > "$labels"
+            queue=true
+          else
+            printf '%s' "$PR_LABELS" | jq --raw-output '.[]' > "$labels"
+            # shellcheck disable=SC2016 # $owner, $name and $branch are GraphQL variables
+            if queue="$(gh api graphql \
+                  --field owner="$owner" --field name="$name" --field branch="$BASE_REF" \
+                  --raw-field query='query($owner: String!, $name: String!, $branch: String!) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } } }' \
+                  --jq '.data.repository.mergeQueue != null')"; then
+              :
+            else
+              echo "::warning title=merge-queue::could not look up a merge queue on ${BASE_REF}; running e2e on this pull request"
+              queue=unknown
+            fi
+          fi
+          echo "Labels:"; sed 's/^/  /' "$labels"
+          echo "Merge queue on ${BASE_REF}: ${queue}"
+          e2e="$(hack/pr-e2e-mode.sh "$EVENT_NAME" "$queue" "$labels")"
+          echo "E2E: ${e2e}"
+          echo "e2e=${e2e}" >> "$GITHUB_OUTPUT"
+          if grep -qxF full-e2e "$labels"; then
+            echo "full_e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Stub plan outputs
+        id: p
+        run: |
+          echo code=true >> "$GITHUB_OUTPUT"
+          echo payload:; jq "{base_ref: .merge_group.base_ref, head_ref: .merge_group.head_ref, base_sha: .merge_group.base_sha, head_sha: .merge_group.head_sha}" "$GITHUB_EVENT_PATH"; echo "github.base_ref=[${GITHUB_BASE_REF:-}] github.ref=[$GITHUB_REF] github.sha=[$GITHUB_SHA]"
+  # Promotion publishes the rewritten packages artifact before opening its PR.
+  # Verify GitHub's prospective merge tree here, so a `packages/` edit pushed to
+  # this PR fails the required E2E Tests status before it can merge.
+  #
+  # Checking the MERGE tree rather than the head is what makes base drift
+  # visible when this job runs — but nothing re-runs it when the base moves:
+  # GitHub does not fire `pull_request` on the base branch advancing, it only
+  # recomputes refs/pull/N/merge. So a `packages/` change landing on the base
+  # after this went green is never re-verified here, and the PR stays mergeable
+  # on the stale result. Finalize repeats the check against the real merge
+  # commit before creating the write-once stable tag, which is where that case
+  # is actually caught — loudly, and before any stable name exists.
+  verify-release-candidate:
+    name: Verify release packages candidate
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == never }}
+    steps:
+      - run: "true"
+  # Reassemble the unified pr.patch from every fragment, then build the installer
+  # LAST: `make -C packages/core/installer image` runs `flux push artifact
+  # --path=packages`, which bundles the WHOLE digest-patched tree into the OCI
+  # artifact the operator pulls — so every other package's digest edit must
+  # already be applied here. e2e consumes the resulting pr.patch unchanged.
+  finalize:
+    name: Finalize (stub)
+    needs:
+      - plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |-
+          test ! -f .sandbox/fail-build
+          mkdir -p _out/assets && echo stub > _out/assets/pr.patch
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pr-patch
+          path: _out/assets/pr.patch
+  # In-tree e2e for SAME-REPO PRs, on Talos nodes running as CONTAINERS, like
+  # every other e2e lane. What containers cannot carry has no lane at all:
+  # DRBD, and with it the `replicated` StorageClass, its Immediate binding mode
+  # and the tenant StorageClass propagation that only applies to
+  # remotely-accessible classes.
+  #
+  # Deliberately NOT named "E2E Tests": the
+  # required "E2E Tests" context is a commit status posted by the `e2e-report`
+  # job (non-fork) or by e2e-fork.yaml (fork). A required *job* that skips
+  # counts as PASSED by branch protection, which is exactly how fork PRs used
+  # to merge with e2e never run (#3257); routing the required context through
+  # a status removes that skip-to-green path. Fork PRs skip this job
+  # (they have no pushed images to pull) and run e2e in the privileged
+  # workflow_run instead.
+  e2e:
+    name: "E2E (in-tree)"
+    # hack/e2e-compose.yaml gives each of the three nodes `cpus: 8` and
+    # `mem_limit: 24576m`, matching what the QEMU guests were given, so the nodes
+    # still demand 24 vCPU and 72 GiB between them. The same headroom argument
+    # therefore still decides the class: on a 24-vCPU runner that is a 1:1 commit
+    # with nothing left for containerd, the kernel, the host iptables MASQUERADE
+    # every image pull traverses and the runner agent, and during "Install
+    # Cozystack" the nodes contend with those and lose cycles. Readiness and
+    # liveness probes then miss their deadlines, a HelmRelease flips InProgress ->
+    # Failed and its dependents cascade to DependencyNotReady -- on a different
+    # component each run, the signature of resource thrash rather than a product
+    # bug. The 32-vCPU / 128 GiB class leaves 8 vCPU (25%) and 56 GiB of headroom
+    # and removes that oversubscription.
+    #
+    # One thing this class does NOT fix, and it is worth knowing before reading a
+    # red run: a container node reports the HOST's CPU and memory as its capacity,
+    # and hack/e2e-container-up.sh counterbalances that with kubelet
+    # systemReserved so the scheduler sees 8 CPU / 24 GiB. That corrects the
+    # scheduler and not what a pod reads from /proc, so a workload that sizes
+    # itself from /proc/cpuinfo or /proc/meminfo is configured for the whole host.
+    runs-on: ubuntu-latest
+    # Covers a green full suite. It does not cover a tenant-Kubernetes suite
+    # running into its node-join deadline, so a red there can end as a
+    # cancelled job. Held to one figure across every lane that runs the full
+    # suite.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      checks: write
+    needs: [plan, finalize, verify-release-candidate]
+    # Regular PRs still enter through finalize. A release-labelled promote PR
+    # enters through resolve_assets only when a maintainer explicitly adds
+    # full-e2e; without that label the immutable rc's already-green suite is not
+    # repeated. The labeled trigger above makes that post-open opt-in start a run.
+    #
+    # Fork PRs never enter here: their build exports OCI archives instead of
+    # pushing images, so there is no closure for this job to test. e2e-fork.yaml
+    # runs the suite for them from the privileged workflow_run and concludes the
+    # required "E2E Tests" status; for same-repo PRs e2e-report concludes it.
+    #
+    # `deferred` is a pull request whose base branch has a merge queue and
+    # which no label asked to test here: the merge group runs this job for it
+    # (see `plan`, step `mode`). The comparison is with the one value that
+    # skips, so an empty output from a `plan` that did not finish cannot be
+    # read as permission to skip the suite.
+    if: |
+      !cancelled()
+      && !github.event.pull_request.head.repo.fork
+      && needs.plan.outputs.e2e != 'deferred'
+      && (
+        needs.finalize.result == 'success'
+        || (
+          needs.verify-release-candidate.result == 'success'
+          && contains(github.event.pull_request.labels.*.name, 'release')
+          && contains(github.event.pull_request.labels.*.name, 'full-e2e')
+        )
+      )
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Stub e2e
+        run: hack/stub-e2e.sh
+  # Report the required "E2E Tests" gate as a commit status rather than relying
+  # on a job named "E2E Tests". A required *job* that is skipped counts
+  # as PASSED by branch protection — desired for docs-only PRs, but the exact
+  # hole that let fork PRs merge with e2e never run (#3257). This job always runs
+  # on same-repo PRs and concludes "E2E Tests" deterministically:
+  #   • plan failed              → failure
+  #   • docs-only PR (code!=true)→ success (e2e not required)
+  #   • in-tree e2e succeeded     → success
+  #   • otherwise (skipped/failed/cancelled with code changes) → failure
+  # Fork PRs skip this job; e2e-fork.yaml concludes "E2E Tests" for them, so a
+  # fork PR stays "Expected"/not-mergeable until the privileged run reports.
+  #
+  # The required "E2E Tests" merge gate is published as a COMMIT STATUS with the
+  # default GITHUB_TOKEN (+ statuses:write) — NOT as a job, and NOT as a
+  # check-run.
+  #   - Not a job: a *skipped* required job counts as passed by branch
+  #     protection, which is how fork PRs used to merge with e2e never run
+  #     (#3257). A status is "success" only when this job posts it; a
+  #     never-posted required status stays "Expected" and blocks the merge.
+  #   - Not a check-run: a check-run made with the default token floats into an
+  #     arbitrary GitHub Actions check-suite (it rendered under "PR size label"),
+  #     and an app-token check-run needs the app granted checks:write. A commit
+  #     status has neither problem — branch protection matches it by context name
+  #     and it carries no check-suite grouping. Safe with the default token: a
+  #     fork's pull_request token is read-only and cannot post a status, so only
+  #     same-repo runs (this job, guarded !fork) and the privileged workflow_run
+  #     in e2e-fork.yaml can set it.
+  # REQUIRES main branch protection to require the "E2E Tests" status context —
+  # see docs/agents/e2e-testing.md §10.
+  #
+  # The `labeled` guard must stay in lockstep with `plan`'s: this job runs if and
+  # only if `plan` runs. `labeled` events other than full-e2e/release are
+  # discarded there, so without the same guard this job would run with plan *skipped*, read
+  # PLAN_RESULT != 'success', and post "E2E Tests" = failure — clobbering an
+  # already-green required status every time anyone labels an open PR.
+  e2e-report:
+    name: "Report E2E status"
+    needs: ["plan", "e2e", "verify-release-candidate"]
+    # !cancelled() rather than always(). A cancelled run no longer owns the
+    # status for its head SHA, because something superseded it and that
+    # something is now responsible. Posting from here would stamp a red on a
+    # suite that never finished, and the run that replaced it may be one that
+    # deliberately posts nothing, leaving nothing to flip it back. A cancelled
+    # run must report nothing.
+    #
+    # Cancellation still reaches this job from a push, from a `full-e2e` label
+    # run superseding the head run, and from a manual cancel. It no longer
+    # reaches it from a label the workflow discards: those run in their own
+    # concurrency group (see the key at the top of this file) precisely so they
+    # cannot cancel a live run.
+    #
+    # The last term hands the status to `e2e-prequeue` when the suite is not
+    # the gate for this run. The two jobs' terms are exact complements, so one
+    # of them concludes the status for every run and never both.
+    if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && (github.event.action != 'labeled' || github.event.label.name == 'full-e2e' || github.event.label.name == 'e2e' || github.event.label.name == 'release') && (needs.plan.result != 'success' || needs.plan.outputs.e2e == 'gate') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To read when this run was created, for the retry window below.
+      actions: read
+      statuses: write
+    steps:
+      - name: Report "E2E Tests" commit status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CODE: ${{ needs.plan.outputs.code }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          CANDIDATE_RESULT: ${{ needs.verify-release-candidate.result }}
+          IS_RELEASE: ${{ contains(github.event.pull_request.labels.*.name, 'release') }}
+          IS_FULL_E2E: ${{ contains(github.event.pull_request.labels.*.name, 'full-e2e') }}
+          HEAD_SHA: ${{ env.STATUS_SHA }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # A merge group whose first attempt failed is re-run once, by
+          # merge-queue.yaml, when the attempt ended within this many minutes
+          # of the run being created. The queue drops a pull request whose
+          # required status has not concluded inside its status check timeout,
+          # at most 360 minutes, and a second attempt that cannot finish
+          # inside it only holds the queue for a result nobody will read: a
+          # full suite takes about four hours. So the window is what is left
+          # of 360 once a build and a full suite are set aside, which admits
+          # the failures a re-run can still answer for, a build, a unit test,
+          # an install or an early suite.
+          RETRY_WINDOW_MINUTES: "75"
+        with:
+          script: |
+            const { PLAN_RESULT, CODE, E2E_RESULT, CANDIDATE_RESULT, IS_RELEASE, IS_FULL_E2E, HEAD_SHA, RUN_URL, RETRY_WINDOW_MINUTES } = process.env;
+            let state, description;
+            if (PLAN_RESULT !== 'success') {
+              state = 'failure';
+              description = `plan job did not succeed (result: ${PLAN_RESULT})`;
+            } else if (IS_RELEASE === 'true' && CANDIDATE_RESULT !== 'success') {
+              state = 'failure';
+              description = `release packages candidate did not verify (result: ${CANDIDATE_RESULT})`;
+            } else if (CODE !== 'true') {
+              state = 'success';
+              description = 'no code changed (docs, metadata or CI-only tools) — e2e not required';
+            } else if (IS_RELEASE === 'true' && IS_FULL_E2E !== 'true') {
+              // Release promotion PRs deliberately do not repeat e2e: the rc was
+              // already verified against the immutable candidate whose digests
+              // this tree pins, which is the whole point of the rc gate. The `e2e`
+              // job skips for exactly this case, and while the gate was a job that
+              // skip satisfied branch protection. Now that the gate is a status,
+              // the skip has to be reported explicitly or every promotion needs a
+              // full suite re-run or an admin override.
+              state = 'success';
+              description = 'release promotion — verified at rc, e2e not repeated (add full-e2e to force a run)';
+            } else if (E2E_RESULT === 'success') {
+              state = 'success';
+              description = 'in-tree e2e passed';
+            } else {
+              state = 'failure';
+              description = `in-tree e2e did not pass (result: ${E2E_RESULT})`;
+            }
+            // One automatic re-run of a failed merge group. The queue removes a
+            // pull request the moment its required status fails, so a failure
+            // that is going to be retried must not be published: the status
+            // stays `pending`, and merge-queue.yaml, which runs once this run
+            // has completed, re-runs the failed jobs when it finds it so. The
+            // second attempt reaches this step with run_attempt 2 and publishes
+            // whatever it got. If nothing re-runs the jobs, the status never
+            // concludes and the queue's own timeout drops the pull request,
+            // which is the outcome a failure would have had.
+            //
+            // The retry is the deliberate exception to "no retries on
+            // deterministic steps" (docs/agents/e2e-testing.md §1): a red
+            // merge group puts the pull request back in front of a person and
+            // rebuilds every group queued behind it, so one flake costs the
+            // queue several suites. It is one re-run, of a whole attempt, and
+            // the failed attempt stays in the run's history.
+            if (context.eventName === 'merge_group' && state === 'failure' && process.env.GITHUB_RUN_ATTEMPT === '1') {
+              let elapsed = Infinity;
+              try {
+                const run = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: context.runId });
+                elapsed = (Date.now() - Date.parse(run.data.created_at)) / 60000;
+              } catch (err) {
+                core.warning(`could not read when this run was created (${err}) — not retrying`);
+              }
+              if (elapsed <= Number(RETRY_WINDOW_MINUTES)) {
+                state = 'pending';
+                description = `attempt 1 failed (${description}) — re-running once`.slice(0, 140);
+              } else {
+                core.info(`attempt 1 ended ${Math.round(elapsed)} min after the run was created, past the ${RETRY_WINDOW_MINUTES} min retry window`);
+              }
+            }
+            try {
+              await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: HEAD_SHA,
+                state,
+                context: 'E2E Tests',
+                description,
+                target_url: RUN_URL,
+              });
+            } catch (err) {
+              // The 'E2E Tests' status is the required merge gate. If we cannot
+              // publish it, fail loudly and fail-closed: setFailed keeps the job
+              // red and the required status unreported ("Expected"), so the PR
+              // stays non-mergeable.
+              core.setFailed(`Failed to report E2E Tests status: ${err}`);
+              return;
+            }
+            core.info(`E2E Tests → ${state}: ${description}`);
+  # Concludes "E2E Tests" for a pull request the suite does not gate: its base
+  # branch has a merge queue, and the queue runs the suite on the merge group
+  # (`plan`, step `mode`). The status still has to conclude here, because a
+  # pull request enters the queue only once its required checks have passed.
+  #
+  # It reports what this run did establish: that the unit and controller
+  # tests pass and the images build. That is the cheap part of what the status
+  # stood for when the suite ran here, and keeping it in front of the queue is
+  # what keeps the queue for the suite: a pull request that fails to build
+  # would fail its merge group too, twenty minutes in, and take the groups
+  # queued behind it down for a rebuild.
+  #
+  # With the `e2e` or `full-e2e` label the suite runs on the pull request as
+  # well, as the `E2E (in-tree)` job. This job does not wait for it and does
+  # not read it: a run somebody asked for must not be able to keep the pull
+  # request out of the queue that tests it anyway.
+  #
+  # Runs if and only if `e2e-report` does not; see the guard there.
+  e2e-prequeue:
+    name: "Report pre-queue status"
+    needs: ["plan", "finalize"]
+    if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && (github.event.action != 'labeled' || github.event.label.name == 'full-e2e' || github.event.label.name == 'e2e' || github.event.label.name == 'release') && !(needs.plan.result != 'success' || needs.plan.outputs.e2e == 'gate') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Report "E2E Tests" commit status
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CODE: ${{ needs.plan.outputs.code }}
+          E2E: ${{ needs.plan.outputs.e2e }}
+          FINALIZE_RESULT: ${{ needs.finalize.result }}
+          HEAD_SHA: ${{ env.STATUS_SHA }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { CODE, E2E, FINALIZE_RESULT, HEAD_SHA, RUN_URL } = process.env;
+            const where = E2E === 'optional'
+              ? 'e2e gates in the merge queue (the run on this pull request is informational)'
+              : 'e2e runs in the merge queue';
+            let state, description;
+            if (CODE !== 'true') {
+              state = 'success';
+              description = 'no code changed (docs, metadata or CI-only tools) — e2e not required';
+            } else if (FINALIZE_RESULT === 'success') {
+              state = 'success';
+              description = `build and unit tests passed — ${where}`;
+            } else {
+              // finalize needs the unit tests and every build, so anything but
+              // success here is one of them failing or being skipped behind a
+              // failure.
+              state = 'failure';
+              description = `build or unit tests did not pass (finalize: ${FINALIZE_RESULT})`;
+            }
+            try {
+              await github.rest.repos.createCommitStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: HEAD_SHA,
+                state,
+                context: 'E2E Tests',
+                description,
+                target_url: RUN_URL,
+              });
+            } catch (err) {
+              // Fail closed, as e2e-report does: an unreported required status
+              // stays "Expected" and the pull request cannot be queued.
+              core.setFailed(`Failed to report E2E Tests status: ${err}`);
+              return;
+            }
+            core.info(`E2E Tests → ${state}: ${description}`);
