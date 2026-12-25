@@ -241,7 +241,7 @@ jobs:
   verify-release-candidate:
     name: Verify release packages candidate
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == never }}
+    if: ${{ github.event_name == 'never' }}
     steps:
       - run: "true"
   # Reassemble the unified pr.patch from every fragment, then build the installer
