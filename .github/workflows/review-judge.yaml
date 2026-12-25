@@ -1,5 +1,4 @@
 name: Review Judge
-
 # SANDBOX COPY: a review comment starting with 'sandbox-approve' stands in for
 # an approval, because nobody but the author can be asked to approve here.
 
@@ -54,25 +53,20 @@ name: Review Judge
 # this workflow has not judged yet; without that the window is the length of
 # a run. The `merge-group` job reports it on merge groups so that it can be
 # required on a branch with a merge queue.
-
 on:
   pull_request_target:
     types: [opened, reopened, synchronize]
   merge_group:
     types: [checks_requested]
-
 # A newer push supersedes the run for an older one: every run compares the
 # approved commit with its own head, so the newest run judges the whole
 # distance and a cancelled one leaves nothing undone.
 concurrency:
   group: review-judge-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
   cancel-in-progress: true
-
 permissions: {}
-
 env:
   STATUS_CONTEXT: Review Judge
-
 jobs:
   compare:
     name: Compare with the approved commits
@@ -97,7 +91,6 @@ jobs:
             --field state=pending --field context="$STATUS_CONTEXT" \
             --field description="judging the approvals against this push" \
             --field target_url="$RUN_URL" --silent
-
       # The approvals in force: each reviewer's latest review that is not a
       # plain comment, where that review approves. `commit_id` is the head the
       # reviewer approved.
@@ -115,7 +108,6 @@ jobs:
           count="$(jq 'length' "$RUNNER_TEMP/approvals.json")"
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "approvals in force: $count"
-
       - name: Nothing to judge
         if: ${{ steps.approvals.outputs.count == '0' }}
         env:
@@ -127,7 +119,6 @@ jobs:
             --field state=success --field context="$STATUS_CONTEXT" \
             --field description="no approval predates this push" \
             --field target_url="$RUN_URL" --silent
-
       # The base branch, for the scripts and for history to compare against.
       # On pull_request_target this is the default: the pull request's own
       # tree is never checked out, here or anywhere in this workflow.
@@ -138,7 +129,6 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-
       - name: Classify the push against each approved commit
         id: classify
         if: ${{ steps.approvals.outputs.count != '0' }}
@@ -177,7 +167,6 @@ jobs:
             rm -f "$out/delta.txt"
           done
           echo "ask=$ask" >> "$GITHUB_OUTPUT"
-
       - name: Hand the cases over
         if: ${{ steps.approvals.outputs.count != '0' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -186,7 +175,6 @@ jobs:
           path: ${{ runner.temp }}/cases
           if-no-files-found: ignore
           retention-days: 7
-
   # The only job that sees a secret, and the only place the pull request's
   # text is acted on. It has no GitHub token at all: the artifact transfer
   # uses the runner's own credentials, not GITHUB_TOKEN.
@@ -196,30 +184,27 @@ jobs:
     if: ${{ needs.compare.outputs.ask == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions: {}
+    permissions:
+      contents: read
     steps:
       - name: Check out the judge's scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: hack/review-judge
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: review-judge-cases
           path: ${{ runner.temp }}/cases
-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
-
       # The same CLI and the same secret as changelog generation
       # (changelog-generate.yaml), with the CLI's default model. Pinned: this
       # job's safety rests on how one version of it treats its tool flags
       # (hack/review-judge/ask-model.sh), so a new version is taken on purpose.
       - name: Install GitHub Copilot CLI
         run: npm install --global @github/copilot@1.0.129
-
       - name: Ask about each case
         env:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
@@ -237,7 +222,6 @@ jobs:
               rm -f "$answers/$approved.txt"
             fi
           done
-
       - name: Hand the replies over
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -245,7 +229,6 @@ jobs:
           path: ${{ runner.temp }}/answers
           if-no-files-found: ignore
           retention-days: 7
-
   # Acts on the verdicts. It runs whenever there are approvals, whatever became
   # of the two jobs before it: with no verdict for an approval, it dismisses.
   apply:
@@ -264,19 +247,16 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: hack/review-judge
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: review-judge-cases
           path: ${{ runner.temp }}/cases
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: review-judge-answers
           path: ${{ runner.temp }}/answers
-
       - name: Keep or dismiss
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -411,7 +391,6 @@ jobs:
               return;
             }
             await status('success', `${kept} approval(s) kept, ${approvals.length - kept} dismissed`);
-
   # A merge group is the pull request as it was approved and queued; a push to
   # it removes it from the queue. There is nothing to judge, and the status is
   # reported so that it can be a required check on a branch with a queue.
