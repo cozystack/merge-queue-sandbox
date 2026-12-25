@@ -118,12 +118,14 @@ jobs:
             }
             const base = m[1];
 
-            const active = [];
-            for (const status of ['queued', 'in_progress']) {
-              const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
-                { owner, repo, branch: BRANCH, event: 'merge_group', status, per_page: 100 });
-              active.push(...runs);
-            }
+            // Listed by branch alone and filtered here. A run waiting for a
+            // runner between two jobs is not `in_progress`, and the list
+            // filtered by status is served from an index that trails the
+            // runs: asked seconds after the branch went, it has returned
+            // nothing for a run that was plainly going.
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+              { owner, repo, branch: BRANCH, per_page: 100 });
+            const active = runs.filter(run => run.event === 'merge_group' && run.status !== 'completed');
             if (active.length === 0) {
               core.info(`nothing is running for ${BRANCH}`);
               return;
