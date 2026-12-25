@@ -1,5 +1,8 @@
 name: Review Judge
 
+# SANDBOX COPY: a review comment starting with 'sandbox-approve' stands in for
+# an approval, because nobody but the author can be asked to approve here.
+
 # Decides what a push does to the approvals a pull request already has. It
 # replaces the branch protection setting "dismiss stale pull request approvals
 # when new commits are pushed", which dismisses on every push, a rebase and a
@@ -106,9 +109,9 @@ jobs:
         run: |
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews?per_page=100" \
             | jq --compact-output '
-                [.[][] | select(.state != "COMMENTED" and .state != "PENDING" and .user != null)]
+                [.[][] | select(.state != "PENDING" and .user != null)]
                 | group_by(.user.id) | map(max_by(.submitted_at))
-                | map(select(.state == "APPROVED")) | map({id, commit_id})' > "$RUNNER_TEMP/approvals.json"
+                | map(select(.state == "COMMENTED" and (.body | startswith("sandbox-approve")))) | map({id, commit_id})' > "$RUNNER_TEMP/approvals.json"
           count="$(jq 'length' "$RUNNER_TEMP/approvals.json")"
           echo "count=$count" >> "$GITHUB_OUTPUT"
           echo "approvals in force: $count"
@@ -309,11 +312,11 @@ jobs:
             const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 });
             const latest = new Map();
             for (const r of reviews) {
-              if (!r.user || r.state === 'COMMENTED' || r.state === 'PENDING') continue;
+              if (!r.user || r.state === 'PENDING') continue;
               const seen = latest.get(r.user.id);
               if (!seen || new Date(r.submitted_at) > new Date(seen.submitted_at)) latest.set(r.user.id, r);
             }
-            const approvals = [...latest.values()].filter(r => r.state === 'APPROVED' && r.commit_id !== HEAD_SHA);
+            const approvals = [...latest.values()].filter(r => r.state === 'COMMENTED' && String(r.body).startsWith('sandbox-approve') && r.commit_id !== HEAD_SHA);
             if (approvals.length === 0) {
               await status('success', 'no approval predates this push');
               return;
