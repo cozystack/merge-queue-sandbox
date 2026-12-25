@@ -344,7 +344,12 @@ jobs:
                 listeners: { stdout: d => { reply += d.toString(); } },
               });
               if (code_ !== 0) return { keep: false, by: 'model', reason: 'the model gave no usable answer, and no answer means a fresh review', ...facts };
-              const a = JSON.parse(reply);
+              let a;
+              try {
+                a = JSON.parse(reply);
+              } catch (err) {
+                return { keep: false, by: 'model', reason: 'the model gave no usable answer, and no answer means a fresh review', ...facts };
+              }
               const keep = a.decision === 'keep' && a.confidence === 'high';
               return { keep, by: 'model', category: a.category, confidence: a.confidence, reason: a.reason, ...facts };
             };
